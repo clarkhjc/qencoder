@@ -4,14 +4,23 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QFont>
+#include <QFontMetrics>
 #include <QHelpEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QStyle>
 #include <QToolTip>
 
+// 任务表的四类委托：
+// - StateDelegate：状态列，保留模型的状态语义色，避免 QSS 选中态覆盖
+// - ProgressDelegate：进度列，自绘圆角进度条 + 右侧百分比
+// - TimeSpeedDelegate：耗时/速度列，只替换显示文本
+// - ActionDelegate：操作列，按任务状态自绘按钮并处理 hover/点击/tooltip
+
 namespace {
 
+// 将毫秒和倍速格式化为“mm:ss · 1.25x”；没有数据时显示破折号。
 QString formatTimeSpeed(qint64 elapsedMs, double speed)
 {
     if (elapsedMs <= 0 && speed <= 0.001)
@@ -28,8 +37,59 @@ QString formatTimeSpeed(qint64 elapsedMs, double speed)
 
 } // namespace
 
+// ---------------------------------------------------------------- StateDelegate
+
+// 状态列：选中行也要保持模型给出的状态颜色。
+// 默认 delegate 会把文字交给 style/QSS，选中时可能使用 HighlightedText 覆盖
+// ForegroundRole；所以这里先让 style 画背景，再用模型颜色自己画状态文字。
+StateDelegate::StateDelegate(QObject *parent) : QStyledItemDelegate(parent) {}
+
+void StateDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option,
+                          const QModelIndex &index) const
+{
+    QStyleOptionViewItem opt = option;
+    // 先读取默认文本、字体和调色板；文本稍后清空，让样式只画背景。
+    initStyleOption(&opt, index);
+
+    const QString text = opt.text;
+
+    // ForegroundRole 由 TaskTableModel 根据 task.state 返回；直接读取可绕过
+    // 选中态的 HighlightedText/QSS 颜色。
+    QColor color = index.data(Qt::ForegroundRole).value<QBrush>().color();
+    if (!color.isValid()) {
+        // 模型没有提供颜色时，退回主题的普通/选中文字色。
+        color = opt.palette.color((opt.state & QStyle::State_Selected)
+                                      ? QPalette::HighlightedText
+                                      : QPalette::Text);
+    }
+
+    // 让样式只画背景、选中态和 hover；文字由后面的 drawText 自己绘制。
+    opt.text.clear();
+    opt.state &= ~QStyle::State_HasFocus;
+    QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
+    style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
+
+    if (text.isEmpty())
+        return;
+
+    // save/restore 保护画笔和字体，避免影响后续单元格。
+    painter->save();
+    painter->setPen(color);
+    painter->setFont(opt.font);
+
+    // 内容区由样式决定，自动应用主题里的 QSS padding；样式不可用时回退到 10px。
+    QRect content = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, opt.widget);
+    if (!content.isValid())
+        content = opt.rect.adjusted(10, 0, -10, 0);
+
+    // 选中行也使用模型给的状态色，而不是 QSS 的选中文字色。
+    painter->drawText(content, Qt::AlignLeft | Qt::AlignVCenter, text);
+    painter->restore();
+}
+
 // ---------------------------------------------------------------- ProgressDelegate
 
+// 进度列：8px 圆角进度条 + 右侧百分比；背景和选中态仍由样式绘制。
 ProgressDelegate::ProgressDelegate(QObject *parent) : QStyledItemDelegate(parent) {}
 
 void ProgressDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option,
@@ -37,64 +97,91 @@ void ProgressDelegate::paint(QPainter *painter, const QStyleOptionViewItem &opti
 {
     QStyleOptionViewItem opt = option;
     initStyleOption(&opt, index);
+    // 清空 DisplayRole 默认文本（例如 "37%"），避免样式在默认位置重复画文字。
     opt.text.clear();
     opt.state &= ~QStyle::State_HasFocus;
 
+    // 先让样式画背景、选中态和 hover，进度条内容随后叠加。
     QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
     style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
-    const double pct = qBound(0.0, index.data(TaskTableModel::ProgressRole).toDouble(), 100.0);
-    const QRect content = opt.rect.adjusted(10, 0, -10, 0);
+    // 使用 ProgressRole 的原始数值，不解析 DisplayRole 的文本。
+    const double pct =
+        qBound(0.0, index.data(TaskTableModel::ProgressRole).toDouble(), 100.0);
+
+    // 内容区由样式决定，自动应用主题里的 QSS padding；样式不可用时回退到 10px。
+    QRect content =
+        style->subElementRect(QStyle::SE_ItemViewItemText, &opt, opt.widget);
+    if (!content.isValid())
+        content = opt.rect.adjusted(10, 0, -10, 0);
+
+    // 百分比是次要信息：缩小 1pt，最低 8pt；像素字号不调整。
+    QFont font = opt.font;
+    if (font.pointSizeF() > 0)
+        font.setPointSizeF(qMax(8.0, font.pointSizeF() - 1.0));
+
+    // 按实际字体计算 "100%" 宽度，避免大字体或高 DPI 下被裁切。
+    const QFontMetrics fm(font);
+    const int pctWidth =
+        qMax(40, fm.horizontalAdvance(QStringLiteral("100%")) + 8);
+
     constexpr int barHeight = 8;
-    constexpr int pctWidth = 40;
     constexpr int gap = 8;
 
-    const qreal barWidth = qMax(0, content.width() - pctWidth - gap);
+    // 右侧给百分比和间距预留空间，剩余宽度给进度条。
+    const qreal barWidth =
+        qMax<qreal>(0.0, content.width() - pctWidth - gap);
+    // 轨道垂直居中；QRectF 便于按小数比例计算填充宽度。
     const QRectF trackRect(content.x(),
                            content.y() + (content.height() - barHeight) / 2.0,
                            barWidth, barHeight);
     if (trackRect.width() <= 0)
         return;
 
+    // 保护 painter 状态，避免污染后续单元格。
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
     painter->setPen(Qt::NoPen);
 
+    // 轨道：主题 Mid 色 + 低透明度，圆角半径等于高度一半。
     QColor trackColor = opt.palette.color(QPalette::Mid);
-    trackColor.setAlpha(80);
+    trackColor.setAlpha(30);
     painter->setBrush(trackColor);
     painter->drawRoundedRect(trackRect, barHeight / 2.0, barHeight / 2.0);
 
     if (pct > 0.0) {
-        QColor chunkColor = opt.palette.color(QPalette::Highlight);
-        if (!chunkColor.isValid())
-            chunkColor = QColor("#4c8dff");
+        // 填充使用独立强调色，避免与选中行背景同色而“消失”；宽度按百分比缩放。
+        const QColor fillColor("#4c8dff");
         QRectF fillRect = trackRect;
         fillRect.setWidth(trackRect.width() * pct / 100.0);
-        painter->setBrush(chunkColor);
+        painter->setBrush(fillColor);
         painter->drawRoundedRect(fillRect, barHeight / 2.0, barHeight / 2.0);
     }
 
-    const QRect textRect(content.right() - pctWidth + 1, content.y(), pctWidth,
-                         content.height());
-    const bool selected = opt.state & QStyle::State_Selected;
-    painter->setPen(opt.palette.color(selected ? QPalette::HighlightedText : QPalette::Text));
-    QFont font = opt.font;
-    if (font.pointSizeF() > 0)
-        font.setPointSizeF(qMax(8.0, font.pointSizeF() - 1.0));
+    // 百分比区域放在内容区右侧；+1 是因为 QRect::right() 包含端点。
+    const QRect textRect(content.right() - pctWidth + 1, content.y(),
+                         pctWidth, content.height());
+
+    // 交给样式画文字，自动处理选中/禁用态颜色；字体已经缩放。
     painter->setFont(font);
-    painter->drawText(textRect, Qt::AlignRight | Qt::AlignVCenter,
-                      QStringLiteral("%1%").arg(static_cast<int>(pct)));
+    style->drawItemText(
+        painter, textRect, Qt::AlignRight | Qt::AlignVCenter, opt.palette,
+        opt.state.testFlag(QStyle::State_Enabled),
+        QStringLiteral("%1%").arg(static_cast<int>(pct)),
+        opt.state.testFlag(QStyle::State_Selected) ? QPalette::HighlightedText
+                                                   : QPalette::Text);
     painter->restore();
 }
 
 // ---------------------------------------------------------------- TimeSpeedDelegate
 
+// 耗时/速度列：不改变默认绘制方式，只通过 initStyleOption 替换显示文本。
 TimeSpeedDelegate::TimeSpeedDelegate(QObject *parent) : QStyledItemDelegate(parent) {}
 
 void TimeSpeedDelegate::initStyleOption(QStyleOptionViewItem *option,
                                         const QModelIndex &index) const
 {
+    // 保留默认 delegate 的字体、颜色、背景和选中态处理，只覆盖文字。
     QStyledItemDelegate::initStyleOption(option, index);
     if (!index.isValid())
         return;
@@ -104,8 +191,10 @@ void TimeSpeedDelegate::initStyleOption(QStyleOptionViewItem *option,
 
 // ---------------------------------------------------------------- ActionDelegate
 
+// 操作列：没有真实 QToolButton，按任务状态自绘图标按钮，并处理 hover/tooltip/点击。
 ActionDelegate::ActionDelegate(QObject *parent) : QStyledItemDelegate(parent)
 {
+    // 需要 viewport 的鼠标移动事件来实现按钮 hover；parent 必须是 QAbstractItemView。
     m_view = qobject_cast<QAbstractItemView *>(parent);
     if (!m_view)
         return;
@@ -122,9 +211,11 @@ void ActionDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
     opt.text.clear();
     opt.state &= ~QStyle::State_HasFocus;
 
+    // 先让样式画背景/选中态，再在上面叠加操作按钮。
     QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
     style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 
+    // StateRole 决定当前状态可用的按钮集合，不依赖显示文本。
     const auto state = index.data(TaskTableModel::StateRole).value<TranscodeTask::State>();
     const QVector<int> actions = actionsForState(state);
 
@@ -135,14 +226,16 @@ void ActionDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
         if (rect.isEmpty())
             continue;
 
+        // 只有 hover 的 index 和 action 同时匹配时才画背景。
         if (m_hoverAction == action && m_hoverIndex.isValid() && m_hoverIndex == index) {
             QColor hover = opt.palette.color(QPalette::Highlight);
-            hover.setAlpha(50);
+            hover.setAlpha(100);
             painter->setPen(Qt::NoPen);
             painter->setBrush(hover);
             painter->drawRoundedRect(rect, 7, 7);
         }
 
+        // 图标居中绘制，四周留 6px 内边距。
         const QIcon icon = IconFactory::icon(iconName(action));
         if (!icon.isNull())
             icon.paint(painter, rect.adjusted(6, 6, -6, -6), Qt::AlignCenter);
@@ -155,6 +248,7 @@ bool ActionDelegate::helpEvent(QHelpEvent *event, QAbstractItemView *view,
 {
     if (event->type() == QEvent::ToolTip && index.isValid()
         && index.column() == TaskTableModel::ActionColumn) {
+        // tooltip 按具体按钮命中，而不是整个操作单元格。
         const QRect cellRect = view ? view->visualRect(index) : option.rect;
         const int action = actionAt(index, cellRect, event->pos());
         if (action >= 0) {
@@ -172,6 +266,7 @@ bool ActionDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
         && index.column() == TaskTableModel::ActionColumn) {
         auto *mouseEvent = static_cast<QMouseEvent *>(event);
         if (mouseEvent->button() == Qt::LeftButton) {
+            // 鼠标释放时做按钮命中；发出业务 id + 动作，不直接操作队列。
             const QRect cellRect = m_view ? m_view->visualRect(index) : option.rect;
             const int action = actionAt(index, cellRect, mouseEvent->position().toPoint());
             if (action >= 0) {
@@ -189,6 +284,7 @@ bool ActionDelegate::eventFilter(QObject *watched, QEvent *event)
         return QStyledItemDelegate::eventFilter(watched, event);
 
     if (event->type() == QEvent::MouseMove) {
+        // 鼠标移动：更新 hover 的按钮，并仅在状态变化时请求重绘。
         auto *mouseEvent = static_cast<QMouseEvent *>(event);
         const QPoint pos = mouseEvent->position().toPoint();
         const QModelIndex index = m_view->indexAt(pos);
@@ -211,6 +307,7 @@ bool ActionDelegate::eventFilter(QObject *watched, QEvent *event)
         m_view->viewport()->setCursor(newHoverAction >= 0 ? Qt::PointingHandCursor
                                                           : Qt::ArrowCursor);
     } else if (event->type() == QEvent::Leave) {
+        // 离开 viewport：清除 hover 和鼠标指针。
         if (m_hoverIndex.isValid() || m_hoverAction >= 0) {
             m_hoverIndex = QPersistentModelIndex();
             m_hoverAction = -1;
@@ -221,6 +318,7 @@ bool ActionDelegate::eventFilter(QObject *watched, QEvent *event)
     return QStyledItemDelegate::eventFilter(watched, event);
 }
 
+// 状态 -> 可用操作；结束态只保留删除。
 QVector<int> ActionDelegate::actionsForState(TranscodeTask::State state) const
 {
     switch (state) {
@@ -246,11 +344,12 @@ QRect ActionDelegate::buttonRect(const QRect &cellRect, TranscodeTask::State sta
     if (index < 0)
         return {};
 
+    // 按钮从单元格左侧开始排列；每个 28x28，间距 2px。
+    // 如果希望整体居中，可先计算 totalWidth 再改为：
+    // x = cellRect.x() + (cellRect.width() - totalWidth) / 2 + ...
     constexpr int buttonSize = 28;
     constexpr int spacing = 2;
-    const int totalWidth = actions.size() * buttonSize + (actions.size() - 1) * spacing;
-    const int x = cellRect.x() + (cellRect.width() - totalWidth) / 2
-                  + index * (buttonSize + spacing);
+    const int x = cellRect.x() + index * (buttonSize + spacing);
     const int y = cellRect.y() + (cellRect.height() - buttonSize) / 2;
     return QRect(x, y, buttonSize, buttonSize);
 }
@@ -260,6 +359,7 @@ int ActionDelegate::actionAt(const QModelIndex &index, const QRect &cellRect,
 {
     if (!index.isValid())
         return -1;
+    // 用与绘制相同的 buttonRect 做命中测试，保证视觉区域和点击区域一致。
     const auto state = index.data(TaskTableModel::StateRole).value<TranscodeTask::State>();
     for (int action : actionsForState(state)) {
         if (buttonRect(cellRect, state, action).contains(pos))
@@ -268,6 +368,7 @@ int ActionDelegate::actionAt(const QModelIndex &index, const QRect &cellRect,
     return -1;
 }
 
+// 动作 -> 图标资源名；IconFactory 负责 SVG 着色。
 QString ActionDelegate::iconName(int action) const
 {
     switch (action) {
@@ -280,6 +381,7 @@ QString ActionDelegate::iconName(int action) const
     }
 }
 
+// 动作 -> tooltip 文案。
 QString ActionDelegate::toolTip(int action) const
 {
     switch (action) {

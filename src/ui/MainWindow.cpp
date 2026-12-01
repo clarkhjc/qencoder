@@ -70,11 +70,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     m_model = new TaskTableModel(this);
     table->setModel(m_model);
 
-    auto *actionDelegate = new ActionDelegate(table);
+    table->setItemDelegateForColumn(TaskTableModel::StateColumn,
+                                    new StateDelegate(table));
     table->setItemDelegateForColumn(TaskTableModel::ProgressColumn,
                                     new ProgressDelegate(table));
     table->setItemDelegateForColumn(TaskTableModel::TimeSpeedColumn,
                                     new TimeSpeedDelegate(table));
+    auto *actionDelegate = new ActionDelegate(table);
     table->setItemDelegateForColumn(TaskTableModel::ActionColumn, actionDelegate);
 
     auto *header = table->horizontalHeader();

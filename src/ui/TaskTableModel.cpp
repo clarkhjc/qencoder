@@ -10,9 +10,9 @@ QColor stateColor(TranscodeTask::State state)
 {
     switch (state) {
     case TranscodeTask::State::Waiting: return QColor("#8b949e");
-    case TranscodeTask::State::Running: return QColor("#2ea043");
+    case TranscodeTask::State::Running: return QColor("#4c8dff"); // 蓝色：进行中
     case TranscodeTask::State::Paused: return QColor("#d29922");
-    case TranscodeTask::State::Done: return QColor("#2ea043");
+    case TranscodeTask::State::Done: return QColor("#2ea043");    // 绿色：已完成
     case TranscodeTask::State::Failed: return QColor("#f85149");
     case TranscodeTask::State::Cancelled: return QColor("#8b949e");
     }

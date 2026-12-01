@@ -10,6 +10,18 @@
 class QAbstractItemView;
 class QHelpEvent;
 
+// 状态列：选中行也保持状态颜色（避免 QSS 的 selected 文本色覆盖
+// ForegroundRole，导致"转码中 -> 完成"看不出颜色变化）
+class StateDelegate : public QStyledItemDelegate
+{
+    Q_OBJECT
+public:
+    explicit StateDelegate(QObject *parent = nullptr);
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override;
+};
+
 // 进度列：圆角进度条 + 右侧百分比
 class ProgressDelegate : public QStyledItemDelegate
 {
