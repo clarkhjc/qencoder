@@ -24,7 +24,7 @@ public:
     // 取消：ffprobe 阶段直接终止；ffmpeg 阶段先 SIGTERM，2 秒后仍未退出则 SIGKILL
     void cancel();
 
-    // 暂停：macOS/Linux 用 SIGSTOP 冻结进程；不支持的平台返回 false
+    // 暂停：macOS/Linux 用 SIGSTOP 冻结进程；只有信号成功发送才返回 true
     bool pause();
     bool resume();
 

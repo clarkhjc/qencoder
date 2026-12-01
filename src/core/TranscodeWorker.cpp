@@ -9,6 +9,7 @@
 #include <QRegularExpression>
 
 #ifdef Q_OS_UNIX
+#include <cerrno>
 #include <signal.h>
 #include <unistd.h>
 #endif
@@ -32,6 +33,28 @@ bool isCopyCodec(const QString &codec)
     const QString c = codec.trimmed();
     return c.isEmpty() || c.compare(QStringLiteral("copy"), Qt::CaseInsensitive) == 0;
 }
+
+#ifdef Q_OS_UNIX
+bool sendUnixSignal(const QProcess &process, int sig, const char *name)
+{
+    if (process.state() != QProcess::Running)
+        return false;
+
+    const qint64 pid = process.processId();
+    if (pid <= 0) {
+        // kill(0, ...) 会发给调用者所在的整个进程组，绝不能对无效 PID 调用
+        qWarning() << name << "skipped: invalid pid";
+        return false;
+    }
+
+    if (::kill(static_cast<pid_t>(pid), sig) != 0) {
+        const int error = errno;
+        qWarning() << name << "failed for pid" << pid << "errno" << error;
+        return false;
+    }
+    return true;
+}
+#endif
 
 } // namespace
 
@@ -300,8 +323,9 @@ void TranscodeWorker::cancel()
 
     if (m_proc.state() != QProcess::NotRunning) {
 #ifdef Q_OS_UNIX
-        if (m_paused)
-            kill(m_proc.processId(), SIGCONT); // 停止的进程需先继续才会处理 SIGTERM
+        // 停止的进程需先继续才会处理 SIGTERM；SIGKILL 则可以直接终止
+        if (m_paused && sendUnixSignal(m_proc, SIGCONT, "SIGCONT"))
+            m_paused = false;
 #endif
         m_proc.terminate();
         QTimer::singleShot(2000, &m_proc, [this] {
@@ -317,21 +341,22 @@ void TranscodeWorker::cancel()
 bool TranscodeWorker::pause()
 {
 #ifdef Q_OS_UNIX
-    if (m_proc.state() == QProcess::Running) {
-        m_paused = true;
-        kill(m_proc.processId(), SIGSTOP);
-        return true;
-    }
+    if (!sendUnixSignal(m_proc, SIGSTOP, "SIGSTOP"))
+        return false;
+    m_paused = true;
+    return true;
+#else
+    return false; // 非 Unix 平台不支持进程暂停
 #endif
-    return false; // 平台不支持，或 ffmpeg 尚未真正启动
 }
 
 bool TranscodeWorker::resume()
 {
 #ifdef Q_OS_UNIX
     if (m_proc.state() == QProcess::Running) {
+        if (!sendUnixSignal(m_proc, SIGCONT, "SIGCONT"))
+            return false;
         m_paused = false;
-        kill(m_proc.processId(), SIGCONT);
         return true;
     }
 #endif

@@ -376,6 +376,84 @@ int main(int argc, char *argv[])
     }
 #endif
 
+    // 4i2. 运行中暂停/恢复：SIGSTOP 冻结进程，SIGCONT 恢复后再取消
+#ifdef Q_OS_UNIX
+    {
+        const QString fakeDir = dir.filePath("fakebin_pause");
+        QDir().mkpath(fakeDir);
+        const bool ok1 = writeExecutable(
+            fakeDir + "/ffmpeg",
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"-version\" ]; then echo 'ffmpeg version 9.9.9 fake'; exit 0; fi\n"
+            "trap 'exit 143' TERM INT\n"
+            "i=0\n"
+            "while [ $i -lt 100 ]; do\n"
+            "  echo \"out_time_us=$((i*100000))\"\n"
+            "  echo 'speed=1.0x'\n"
+            "  i=$((i+1))\n"
+            "  sleep 0.05\n"
+            "done\n"
+            "exit 0\n");
+        const bool ok2 = writeExecutable(
+            fakeDir + "/ffprobe",
+            "#!/bin/sh\necho '{\"format\":{\"duration\":\"10.0\"},\"streams\":[]}'\nexit 0\n");
+        CHECK(ok1 && ok2, "暂停测试假 ffmpeg/ffprobe 创建");
+
+        qputenv("QENCODER_FFMPEG_DIR", fakeDir.toUtf8());
+        EnvironmentCheck::initialize();
+
+        TranscodeWorker w;
+        CHECK(!w.pause(), "未启动时 pause() 返回 false");
+        CHECK(!w.resume(), "未启动时 resume() 返回 false");
+
+        TranscodeTask pt;
+        pt.id = QStringLiteral("pause-test");
+        pt.inputPath = input;
+        pt.outputPath = dir.filePath("pause_out.mp4");
+
+        bool pauseOk = false;
+        bool resumeOk = false;
+        bool finished = false;
+        bool scheduled = false;
+        TranscodeTask::State finalState = TranscodeTask::State::Running;
+
+        QObject::connect(&w, &TranscodeWorker::done,
+                         [&](const QString &, TranscodeTask::State st, QString) {
+                             finalState = st;
+                             finished = true;
+                         });
+        QObject::connect(&w, &TranscodeWorker::progress, &w,
+                         [&](const QString &, double, qint64, double) {
+                             if (scheduled)
+                                 return;
+                             scheduled = true;
+                             QTimer::singleShot(100, &w, [&] {
+                                 pauseOk = w.pause();
+                                 QTimer::singleShot(200, &w, [&] {
+                                     resumeOk = w.resume();
+                                     QTimer::singleShot(200, &w, [&] { w.cancel(); });
+                                 });
+                             });
+                         });
+
+        QEventLoop loop;
+        QObject::connect(&w, &TranscodeWorker::done, &loop, &QEventLoop::quit);
+        QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+
+        w.run(pt, p);
+        loop.exec();
+
+        CHECK(pauseOk, "运行中 pause() 成功");
+        CHECK(resumeOk, "暂停后 resume() 成功");
+        CHECK(finished && finalState == TranscodeTask::State::Cancelled,
+              "暂停/恢复后取消状态为 Cancelled");
+        CHECK(!QFileInfo::exists(pt.outputPath), "暂停测试不残留输出");
+
+        qunsetenv("QENCODER_FFMPEG_DIR");
+        EnvironmentCheck::initialize(); // 恢复真实 ffmpeg
+    }
+#endif
+
     {
         QSettings cleanup;
         cleanup.clear();
