@@ -14,7 +14,7 @@ progress, atomic output files, and SQLite-backed task recovery.
 
 <br>
 
-![QEncoder main window](docs/screenshots/main-dark.png)
+![QEncoder main window](docs/screenshots/main-light.png)
 
 ## Features
 
