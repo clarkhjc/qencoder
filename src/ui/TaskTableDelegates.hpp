@@ -9,6 +9,7 @@
 
 class QAbstractItemView;
 class QHelpEvent;
+class RoundedToolTip;
 
 // 状态列：选中行也保持状态颜色（避免 QSS 的 selected 文本色覆盖
 // ForegroundRole，导致"转码中 -> 完成"看不出颜色变化）
@@ -73,8 +74,11 @@ private:
     int actionAt(const QModelIndex &index, const QRect &cellRect, const QPoint &pos) const;
     QString iconName(int action) const;
     QString toolTip(int action) const;
+    void showToolTip(const QString &text, const QPoint &globalPos);
+    void hideToolTip();
 
     QAbstractItemView *m_view = nullptr;
     QPersistentModelIndex m_hoverIndex;
     int m_hoverAction = -1;
+    RoundedToolTip *m_toolTip = nullptr;
 };

@@ -4,13 +4,14 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QColor>
 #include <QFont>
 #include <QFontMetrics>
 #include <QHelpEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QStyle>
-#include <QToolTip>
+#include <QWidget>
 
 // 任务表的四类委托：
 // - StateDelegate：状态列，保留模型的状态语义色，避免 QSS 选中态覆盖
@@ -19,6 +20,16 @@
 // - ActionDelegate：操作列，按任务状态自绘按钮并处理 hover/点击/tooltip
 
 namespace {
+
+// 将两种颜色按比例混合，用于生成与背景有轻微对比的 tooltip 底色。
+QColor mixColor(const QColor &base, const QColor &overlay, qreal ratio)
+{
+    const qreal inv = 1.0 - ratio;
+    return QColor(qRound(base.red() * inv + overlay.red() * ratio),
+                  qRound(base.green() * inv + overlay.green() * ratio),
+                  qRound(base.blue() * inv + overlay.blue() * ratio),
+                  base.alpha());
+}
 
 // 将毫秒和倍速格式化为“mm:ss · 1.25x”；没有数据时显示破折号。
 QString formatTimeSpeed(qint64 elapsedMs, double speed)
@@ -252,7 +263,7 @@ bool ActionDelegate::helpEvent(QHelpEvent *event, QAbstractItemView *view,
         const QRect cellRect = view ? view->visualRect(index) : option.rect;
         const int action = actionAt(index, cellRect, event->pos());
         if (action >= 0) {
-            QToolTip::showText(event->globalPos(), toolTip(action), view);
+            showToolTip(toolTip(action), event->globalPos());
             return true;
         }
     }
@@ -266,6 +277,8 @@ bool ActionDelegate::editorEvent(QEvent *event, QAbstractItemModel *model,
         && index.column() == TaskTableModel::ActionColumn) {
         auto *mouseEvent = static_cast<QMouseEvent *>(event);
         if (mouseEvent->button() == Qt::LeftButton) {
+            // 点击后先隐藏自定义 tooltip，再处理动作。
+            hideToolTip();
             // 鼠标释放时做按钮命中；发出业务 id + 动作，不直接操作队列。
             const QRect cellRect = m_view ? m_view->visualRect(index) : option.rect;
             const int action = actionAt(index, cellRect, mouseEvent->position().toPoint());
@@ -300,6 +313,8 @@ bool ActionDelegate::eventFilter(QObject *watched, QEvent *event)
         }
 
         if (newHoverIndex != m_hoverIndex || newHoverAction != m_hoverAction) {
+            // 鼠标移到别的按钮/离开按钮时，先隐藏旧 tooltip。
+            hideToolTip();
             m_hoverIndex = newHoverIndex;
             m_hoverAction = newHoverAction;
             m_view->viewport()->update();
@@ -307,13 +322,18 @@ bool ActionDelegate::eventFilter(QObject *watched, QEvent *event)
         m_view->viewport()->setCursor(newHoverAction >= 0 ? Qt::PointingHandCursor
                                                           : Qt::ArrowCursor);
     } else if (event->type() == QEvent::Leave) {
-        // 离开 viewport：清除 hover 和鼠标指针。
+        // 离开 viewport：清除 hover、tooltip 和鼠标指针。
+        hideToolTip();
         if (m_hoverIndex.isValid() || m_hoverAction >= 0) {
             m_hoverIndex = QPersistentModelIndex();
             m_hoverAction = -1;
             m_view->viewport()->update();
         }
         m_view->viewport()->unsetCursor();
+    } else if (event->type() == QEvent::Wheel
+               || event->type() == QEvent::MouseButtonPress) {
+        // 滚动或点击时，tooltip 的位置/上下文可能已经变化。
+        hideToolTip();
     }
     return QStyledItemDelegate::eventFilter(watched, event);
 }
@@ -392,4 +412,87 @@ QString ActionDelegate::toolTip(int action) const
     case Remove: return tr("移除");
     default: return {};
     }
+}
+
+// 自定义圆角 tooltip：无边框顶层窗口 + 半透明背景，避免 QToolTip 的
+// 原生窗口 frame 在圆角外侧留下矩形边框。
+class RoundedToolTip : public QWidget
+{
+public:
+    explicit RoundedToolTip(QWidget *parent)
+        : QWidget(parent, Qt::ToolTip | Qt::FramelessWindowHint)
+    {
+        setAttribute(Qt::WA_TranslucentBackground);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setWindowFlag(Qt::NoDropShadowWindowHint, true);
+        if (parent)
+            setFont(parent->font());
+    }
+
+    void setColors(const QColor &background, const QColor &text)
+    {
+        m_background = background;
+        m_textColor = text;
+        update();
+    }
+
+    void showText(const QString &text, const QPoint &globalPos)
+    {
+        m_text = text;
+        const QFontMetrics fm(font());
+        resize(fm.horizontalAdvance(text) + 40, fm.height() + 24);
+        move(globalPos + QPoint(12, 16));
+        show();
+        raise();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(m_background);
+        painter.drawRoundedRect(rect(), 8, 8);
+
+        painter.setPen(m_textColor);
+        painter.drawText(rect().adjusted(10, 6, -10, -6),
+                         Qt::AlignCenter, m_text);
+    }
+
+private:
+    QString m_text;
+    QColor m_background;
+    QColor m_textColor;
+};
+
+void ActionDelegate::showToolTip(const QString &text, const QPoint &globalPos)
+{
+    if (!m_view)
+        return;
+
+    if (!m_toolTip)
+        m_toolTip = new RoundedToolTip(m_view);
+
+    // 跟随当前主题的卡片/文字色，不依赖 QToolTip 的 QSS。
+    const QPalette pal = m_view->palette();
+    QColor background = pal.color(QPalette::Base);
+    QColor textColor = pal.color(QPalette::Text);
+    if (!background.isValid())
+        background = pal.color(QPalette::Window);
+    if (!textColor.isValid())
+        textColor = pal.color(QPalette::WindowText);
+
+    // 轻微混入文字色，让 tooltip 与主窗口/表格背景区分开，同时保持无边框。
+    background = mixColor(background, textColor, 0.10);
+
+    m_toolTip->setColors(background, textColor);
+    m_toolTip->showText(text, globalPos);
+}
+
+void ActionDelegate::hideToolTip()
+{
+    if (m_toolTip)
+        m_toolTip->hide();
 }
